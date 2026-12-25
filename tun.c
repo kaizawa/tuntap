@@ -68,6 +68,13 @@ static void tun_generate_mac_addr(void);
 static mblk_t *tun_eth_hdr(mblk_t *mp, int type);
 #endif
 
+/* Bytes of link header tun_frame() parses in the first mblk of a frame */
+#ifdef TUNTAP_TAP
+#define TUN_HDR_LEN	sizeof(struct ether_header)
+#elif defined(TUNTAP_TUN)
+#define TUN_HDR_LEN	1	/* the IP version nibble */
+#endif
+
 #ifdef TUNTAP_TAP
 static unsigned char broadcastaddr[6] = {0xff, 0xff, 0xff, 0xff, 0xff, 0xff};
 static struct ether_addr localmacaddr;
@@ -1129,7 +1136,18 @@ static void tun_frame(queue_t *wq, mblk_t *mp, int q)
   u_short type = 0; /* In TAP mode, it only gets passed to tun_initdata_ind(), which ignores it */
 #if defined(TUNTAP_TUN)
   unsigned char ip_v; /* IP version */
+#endif
 
+  /*
+   * Below we look at the Ethernet header (TAP) or the IP version (TUN),
+   * so it has to be in the first mblk.  Drop runt frames.
+   */
+  if( MBLKL(mp) < (intptr_t)TUN_HDR_LEN && !pullupmsg(mp, TUN_HDR_LEN) ){
+     freemsg(mp);
+     return;
+  }
+
+#if defined(TUNTAP_TUN)
   ip_v = mp->b_rptr[0] >> 4;
   if(ip_v == 6)
      type = ETHERTYPE_IPV6;
