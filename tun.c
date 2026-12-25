@@ -432,8 +432,13 @@ static struct tunppa * tun_alloc_ppa(int id)
   tun_ppa[id] = ppa;
 
 #ifdef TUNTAP_TAP
-  /* Copy local mac address and use it for this ppa */
+  /*
+   * Copy local mac address and use it for this ppa.  Mix in the unit
+   * number so that tap interfaces do not share a MAC address; unit 0
+   * keeps the base address.
+   */
   bcopy(&localmacaddr, &ppa->etheraddr, ETHERADDRL);
+  ppa->etheraddr.ether_addr_octet[5] ^= (uchar_t)id;
 #endif
 
   return ppa;
