@@ -240,8 +240,12 @@ static int tundetach(dev_info_t *dev, ddi_detach_cmd_t cmd)
   DBG(CE_CONT,"tun: tundetach\n");
 
   if( cmd == DDI_DETACH ){
+     /* Streams are still open: the driver cannot go away */
+     if( tun_str != NULL )
+        return (DDI_FAILURE);
      ddi_prop_remove_all(dev);
      ddi_remove_minor_node(dev, NULL);
+     tun_dev = NULL;
      return (DDI_SUCCESS);
   } else if( (cmd == DDI_SUSPEND)
 #ifndef SOL11             
@@ -258,17 +262,21 @@ static int tundetach(dev_info_t *dev, ddi_detach_cmd_t cmd)
  */
 static int tuninfo(dev_info_t *devi, ddi_info_cmd_t infocmd, void *arg, void **result)
 {
-  dev_t dev = (dev_t)arg;
-
   DBG(CE_CONT,"tun: tuninfo\n");
 
+  /*
+   * There is a single instance, 0.  Minor numbers are handed out per
+   * stream by tunopen() and are not instance numbers.
+   */
   switch( infocmd ){
      case DDI_INFO_DEVT2DEVINFO:
+	if( tun_dev == NULL )
+	   return DDI_FAILURE;
 	*result = tun_dev;
 	return DDI_SUCCESS;
 
      case DDI_INFO_DEVT2INSTANCE:
-	*result = (void *)(intptr_t) getminor(dev);
+	*result = (void *)0;
 	return DDI_SUCCESS;
   }
   return DDI_FAILURE;
