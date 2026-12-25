@@ -1218,6 +1218,20 @@ tun_set_physaddr_req(queue_t *wq, mblk_t *mp)
 
   DBG(CE_CONT,"tun: tun_set_physaddr_req \n");
 
+  /*
+   * The address is taken from right after the primitive, where libdlpi
+   * (and so ifconfig ether) puts it, as before.
+   */
+  if( MBLKL(mp) < (intptr_t)(DL_SET_PHYS_ADDR_REQ_SIZE + ETHERADDRL) ){
+     tundlerrack(wq, mp, DL_SET_PHYS_ADDR_REQ, DL_BADPRIM, 0);
+     return;
+  }
+
+  if( ppa == NULL ){
+     tundlerrack(wq, mp, DL_SET_PHYS_ADDR_REQ, DL_OUTSTATE, 0);
+     return;
+  }
+
   dl_set_phys_addr_req = (dl_set_phys_addr_req_t *)mp->b_rptr;
 
   bcopy((char *)dl_set_phys_addr_req + sizeof (dl_set_phys_addr_req_t), ppa->etheraddr.ether_addr_octet, ETHERADDRL);
