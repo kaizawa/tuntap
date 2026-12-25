@@ -324,8 +324,13 @@ static int tunopen(queue_t *rq, dev_t *dev, int flag, int sflag, cred_t *credp)
         minordev++;
      }
      *dev = makedevice(getmajor(*dev), minordev);
-  } else
+  } else {
      minordev = getminor(*dev);
+     /* Keep tun_str sorted by minor number, the clone case relies on it */
+     for(; (str = *prev); prev = &str->s_next)
+        if(minordev < str->minor)
+           break;
+  }
 
   if( !rq->q_ptr ){
      str = (struct tunstr *)kmem_zalloc(sizeof(struct tunstr), KM_SLEEP);
