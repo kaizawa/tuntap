@@ -761,7 +761,13 @@ static void tun_detach_req(queue_t *wq, mblk_t *mp)
      tun_ppa_unlink(ppa, str);
   DBG(CE_CONT,"tun: str %p detached from PPA %p\n", str, ppa);
 
-  str->ppa = NULL;
+  /*
+   * A control stream still owns its PPA after IP detaches from it
+   * (tunctl plumbs IP on the control stream).  The PPA is freed when
+   * the control stream closes, which needs str->ppa.
+   */
+  if( !(str->flags & TUN_CONTROL) )
+     str->ppa = NULL;
   str->state = DL_UNATTACHED;
 
   tundlokack(wq, mp, DL_DETACH_REQ);
