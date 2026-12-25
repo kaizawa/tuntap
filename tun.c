@@ -54,7 +54,7 @@ static	int  tunattach(dev_info_t *, ddi_attach_cmd_t);
 static	int  tundetach(dev_info_t *, ddi_detach_cmd_t);
 static	int  tuninfo(dev_info_t *, ddi_info_cmd_t, void *, void **);
 static	int  tunopen(queue_t *, dev_t *, int, int, cred_t *);
-static	int  tunclose(queue_t *);
+static	int  tunclose(queue_t *, int, cred_t *);
 static	int  tunwput(queue_t *wq, mblk_t *mb);
 static	int  tunwsrv(queue_t *wq);
 
@@ -128,7 +128,10 @@ static struct cb_ops tun_cb_ops = {
   nochpoll,		/* cb_chpoll */
   ddi_prop_op,		/* cb_prop_op */
   &tun_info,		/* cb_stream */
-  D_NEW | D_MP | D_MTQPAIR | D_MTOUTPERIM | D_MTOCEXCL	/* cb_flag */
+  D_NEW | D_MP | D_MTQPAIR | D_MTOUTPERIM | D_MTOCEXCL,	/* cb_flag */
+  CB_REV,		/* cb_rev */
+  nodev,		/* cb_aread */
+  nodev			/* cb_awrite */
 };
 
 static	struct dev_ops tun_ops = {
@@ -301,7 +304,7 @@ static int tunopen(queue_t *rq, dev_t *dev, int flag, int sflag, cred_t *credp)
   return rc;
 }
 
-static int tunclose(queue_t *rq)
+static int tunclose(queue_t *rq, int flag, cred_t *credp)
 {
   struct tunstr **prev, *tmp, *str=(struct tunstr *)rq->q_ptr;
   struct tunppa *ppa;
@@ -358,7 +361,7 @@ static void tuniocack(queue_t *wq, mblk_t *mp, int ack, int ret, int err)
 }
 
 /* Allocate new PPA */
-struct tunppa * tun_alloc_ppa(int id)
+static struct tunppa * tun_alloc_ppa(int id)
 {
   struct tunppa * ppa;
   register int i;
@@ -839,7 +842,7 @@ static void tun_promiscoff_req(queue_t *wq, mblk_t *mp)
   tundlokack(wq, mp, DL_PROMISCOFF_REQ);
 }
 
-void tun_physaddr_req(queue_t *wq, mblk_t *mp)
+static void tun_physaddr_req(queue_t *wq, mblk_t *mp)
 {
   union   DL_primitives   *dlp;
   int size;
@@ -1155,7 +1158,7 @@ static void tun_enabmulti_req(queue_t *q, mblk_t *mp)
  *
  * Always return DL_OK_ACK
  *****************************************************************************/
-void static tun_disabmulti_req(queue_t *q, mblk_t *mp)
+static void tun_disabmulti_req(queue_t *q, mblk_t *mp)
 {
     tundlokack(q, mp, DL_DISABMULTI_REQ);
     return;
