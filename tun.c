@@ -406,7 +406,7 @@ static void tun_ioctl(queue_t *wq, mblk_t *mp)
         p = *(int *)mp->b_cont->b_rptr;
         /* p = -1; */
 
-	if( p < -1 || p > TUNMAXPPA){
+	if( p < -1 || p >= TUNMAXPPA){
            tuniocack(wq, mp, M_IOCNAK, 0, EINVAL);
 	   return;
 	}
@@ -447,7 +447,7 @@ static void tun_ioctl(queue_t *wq, mblk_t *mp)
      case TUNSETPPA:
 	/* Attach stream to a PPA */
         p = *(int *)mp->b_cont->b_rptr;
-	if( p < 0 || p > TUNMAXPPA){
+	if( p < 0 || p >= TUNMAXPPA){
            tuniocack(wq, mp, M_IOCNAK, 0, EINVAL);
 	   return;
 	}
@@ -640,7 +640,7 @@ static void tun_attach_req(queue_t *wq, mblk_t *mp)
   p = dlp->attach_req.dl_ppa;
 
   /* Attach stream to a PPA */
-  if( p < 0 || p > TUNMAXPPA){
+  if( p < 0 || p >= TUNMAXPPA){
      tundlerrack(wq, mp, dlp->dl_primitive, DL_BADPPA, 0);
      return;
   }
