@@ -422,7 +422,12 @@ static struct tunppa * tun_alloc_ppa(int id)
      if( id == -1 )
 	return NULL;
   }
-  ppa = (struct tunppa *)kmem_zalloc(sizeof(struct tunppa), KM_SLEEP);
+  /*
+   * Called from tun_ioctl() under qwriter(PERIM_OUTER): sleeping here
+   * would stall every tun stream in the system.
+   */
+  if( !(ppa = (struct tunppa *)kmem_zalloc(sizeof(struct tunppa), KM_NOSLEEP)) )
+     return NULL;
   ppa->id = id;
   tun_ppa[id] = ppa;
 
@@ -496,7 +501,17 @@ static void tun_ioctl(queue_t *wq, mblk_t *mp)
 	   return;
 	}
 
+        /*
+         * Allocate the M_SETOPTS first: once the PPA is in tun_ppa[]
+         * there is no way back.
+         */
+        if( !(mopt = allocb(sizeof(struct stroptions), BPRI_LO)) ){
+            tuniocack(wq, mp, M_IOCNAK, 0, ENOMEM);
+            return;
+        }
+
 	if( !(ppa = tun_alloc_ppa(p)) ){
+           freemsg(mopt);
            tuniocack(wq, mp, M_IOCNAK, 0, ENOMEM);
 	   return;
 	}
@@ -505,10 +520,6 @@ static void tun_ioctl(queue_t *wq, mblk_t *mp)
   	ppa->rq = str->rq;
 
         /* Set High Water Mark of STREAM head */
-        if( !(mopt = allocb(sizeof(struct stroptions), BPRI_LO)) ){
-            tuniocack(wq, mp, M_IOCNAK, 0, ENOMEM);
-            return;
-        }
         mopt->b_datap->db_type = M_SETOPTS;
         mopt->b_wptr += sizeof(struct stroptions);
         sop = (struct stroptions *)mopt->b_rptr;
