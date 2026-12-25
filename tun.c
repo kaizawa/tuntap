@@ -1216,6 +1216,21 @@ static void tun_frame(queue_t *wq, mblk_t *mp, int q)
 
   DBG(CE_CONT,"tun: tun_frame str %p PPA %d\n", str, ppa->id);
 
+  /*
+   * A frame from a Protocol stream goes to the Control stream.  If that
+   * is flow controlled, or frames are already waiting on this queue,
+   * queue it behind them so that frames stay in order; tunwsrv() gives
+   * it one more try and drops it if the Control stream is still full.
+   * Queue before showing the frame to sniffers, which then see it once,
+   * when it is sent or dropped.
+   */
+  if( !(str->flags & TUN_CONTROL) && q == TUN_QUEUE &&
+      (wq->q_first != NULL || !canputnext(ppa->rq)) ){
+     DBG(CE_CONT,"tun: queueing frame %lu\n", (ulong_t)msgdsize(mp));
+     (void) putq(wq, mp);
+     return;
+  }
+
   /* Check for the sniffers */
   for( tmp=ppa->p_str; tmp; tmp = tmp->p_next ){
      if( SNIFFER(tmp->flags) && canputnext(tmp->rq) ){
@@ -1235,13 +1250,8 @@ static void tun_frame(queue_t *wq, mblk_t *mp, int q)
      if( canputnext(ppa->rq) ){
              putnext(ppa->rq, mp);
      } else {
-         if( q == TUN_QUEUE ){
-           DBG(CE_CONT,"tun: queueing frame %lu\n", (ulong_t)msgdsize(mp));
-           putbq(wq, mp);
-	} else {
            DBG(CE_CONT,"tun: dropping frame %lu\n", (ulong_t)msgdsize(mp));
            freemsg(mp);
-	}
      }
   } else {
      /* Data from the Control stream.
