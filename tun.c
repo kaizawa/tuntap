@@ -970,6 +970,7 @@ static void tun_unitdata_req(queue_t *wq, mblk_t *mp)
   dl_unitdata_req_t *dl_unitdata_req;
   struct tundladdr *dla;
   u_short  type;
+  t_uscalar_t off;
 #endif
 
   DBG(CE_CONT,"tun: tun_unitdata_req str %p data %lu\n", str, (ulong_t)msgdsize(mp));
@@ -985,8 +986,19 @@ static void tun_unitdata_req(queue_t *wq, mblk_t *mp)
 
 #ifdef TUNTAP_TAP
   /* Add ethernet header, in the case of TAP driver */
+  if( MBLKL(mp) < (intptr_t)DL_UNITDATA_REQ_SIZE ){
+     tundlerrack(wq, mp, DL_UNITDATA_REQ, DL_BADPRIM, 0);
+     return;
+  }
   dl_unitdata_req = (dl_unitdata_req_t *)mp->b_rptr;
-  dla = (struct tundladdr *)((char *)dl_unitdata_req + dl_unitdata_req->dl_dest_addr_offset);
+
+  /* The destination MAC address must lie within the message */
+  off = dl_unitdata_req->dl_dest_addr_offset;
+  if( off > MBLKL(mp) || MBLKL(mp) - off < ETHERADDRL ){
+     tundlerrack(wq, mp, DL_UNITDATA_REQ, DL_BADADDR, 0);
+     return;
+  }
+  dla = (struct tundladdr *)((char *)dl_unitdata_req + off);
 
   /*
    * In general idea, SAP value should be taken from DLSAP address given as a
@@ -1447,6 +1459,11 @@ static int tunwput(queue_t *wq, mblk_t *mp)
 
      case M_PROTO:
      case M_PCPROTO:
+        /* Too short to hold a DLPI primitive */
+        if( MBLKL(mp) < (intptr_t)sizeof(t_uscalar_t) ){
+           freemsg(mp);
+           break;
+        }
         dlp = (union DL_primitives *)mp->b_rptr;
         prim = dlp->dl_primitive;
 
