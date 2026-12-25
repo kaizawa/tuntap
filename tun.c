@@ -387,6 +387,31 @@ static struct tunppa * tun_alloc_ppa(int id)
   return ppa;
 }
 
+/*
+ * Fetch the int argument of TUNNEWPPA and TUNSETPPA.  It arrives either
+ * through I_STR, as ioc_count bytes in b_cont, or as a transparent ioctl,
+ * ioctl(fd, TUNNEWPPA, unit), in which case the stream head passes the
+ * argument value itself as an intptr_t in b_cont.
+ */
+static int tun_ioc_getint(mblk_t *mp, int *valp)
+{
+  struct iocblk *ioc = (struct iocblk *)mp->b_rptr;
+  int err;
+
+  if( ioc->ioc_count == TRANSPARENT ){
+     if( mp->b_cont == NULL ||
+         MBLKL(mp->b_cont) < (intptr_t)sizeof(intptr_t) )
+        return EINVAL;
+     *valp = (int)*(intptr_t *)mp->b_cont->b_rptr;
+     return 0;
+  }
+
+  if( (err = miocpullup(mp, sizeof(int))) != 0 )
+     return err;
+  *valp = *(int *)mp->b_cont->b_rptr;
+  return 0;
+}
+
 /* Handle IOCTLs */
 static void tun_ioctl(queue_t *wq, mblk_t *mp)
 {
@@ -396,15 +421,17 @@ static void tun_ioctl(queue_t *wq, mblk_t *mp)
   int p;
   mblk_t *mopt;
   struct stroptions *sop;
+  int err;
 
   DBG(CE_CONT,"tun: tun_ioctl 0x%x\n", ioc->ioc_cmd);
   switch( ioc->ioc_cmd ){
      case TUNNEWPPA:
 	/* Allocate new PPA and assign control stream */
 
-        /* Reverted to original code */
-        p = *(int *)mp->b_cont->b_rptr;
-        /* p = -1; */
+	if( (err = tun_ioc_getint(mp, &p)) != 0 ){
+           tuniocack(wq, mp, M_IOCNAK, 0, err);
+	   return;
+	}
 
 	if( p < -1 || p >= TUNMAXPPA){
            tuniocack(wq, mp, M_IOCNAK, 0, EINVAL);
@@ -446,7 +473,10 @@ static void tun_ioctl(queue_t *wq, mblk_t *mp)
 
      case TUNSETPPA:
 	/* Attach stream to a PPA */
-        p = *(int *)mp->b_cont->b_rptr;
+	if( (err = tun_ioc_getint(mp, &p)) != 0 ){
+           tuniocack(wq, mp, M_IOCNAK, 0, err);
+	   return;
+	}
 	if( p < 0 || p >= TUNMAXPPA){
            tuniocack(wq, mp, M_IOCNAK, 0, EINVAL);
 	   return;
