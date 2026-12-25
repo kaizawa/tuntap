@@ -267,9 +267,14 @@ static int tuninfo(dev_info_t *devi, ddi_info_cmd_t infocmd, void *arg, void **r
   return DDI_FAILURE;
 }
 
-/* Put a stream on the stream list of a PPA */
+/* Put a stream on the stream list of a PPA, unless it is already on it */
 static void tun_ppa_link(struct tunppa *ppa, struct tunstr *str)
 {
+  struct tunstr *tmp;
+
+  for(tmp = ppa->p_str; tmp; tmp = tmp->p_next)
+     if( tmp == str )
+        return;
   str->p_next = ppa->p_str;
   ppa->p_str = str;
 }
@@ -455,6 +460,12 @@ static void tun_ioctl(queue_t *wq, mblk_t *mp)
 	   return;
 	}
 
+	/* The stream already controls or is attached to a PPA */
+	if( str->ppa ){
+           tuniocack(wq, mp, M_IOCNAK, 0, EINVAL);
+	   return;
+	}
+
 	if( p < -1 || p >= TUNMAXPPA){
            tuniocack(wq, mp, M_IOCNAK, 0, EINVAL);
 	   return;
@@ -508,6 +519,16 @@ static void tun_ioctl(queue_t *wq, mblk_t *mp)
            tuniocack(wq, mp, M_IOCNAK, 0, ENODEV);
 	   break;
 	}
+
+	/* A control stream can only join its own PPA */
+	if( (str->flags & TUN_CONTROL) && str->ppa != ppa ){
+           tuniocack(wq, mp, M_IOCNAK, 0, EINVAL);
+	   break;
+	}
+
+	/* Moving to another PPA: leave the old one first */
+	if( str->ppa && str->ppa != ppa )
+	   tun_ppa_unlink(str->ppa, str);
 	tun_ppa_link(ppa, str);
 	str->ppa = ppa;
 
@@ -699,6 +720,16 @@ static void tun_attach_req(queue_t *wq, mblk_t *mp)
      tundlerrack(wq, mp, dlp->dl_primitive, DL_BADPPA, 0);
      return;
   }
+
+  /* A control stream can only attach to its own PPA (tunctl does this) */
+  if( (str->flags & TUN_CONTROL) && str->ppa != ppa ){
+     tundlerrack(wq, mp, dlp->dl_primitive, DL_BADPPA, 0);
+     return;
+  }
+
+  /* Set by TUNSETPPA to another PPA: leave that one first */
+  if( str->ppa && str->ppa != ppa )
+     tun_ppa_unlink(str->ppa, str);
   tun_ppa_link(ppa, str);
   str->ppa = ppa;
   str->state = DL_UNBOUND;
