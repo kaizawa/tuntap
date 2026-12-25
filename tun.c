@@ -54,7 +54,7 @@ static	int  tunattach(dev_info_t *, ddi_attach_cmd_t);
 static	int  tundetach(dev_info_t *, ddi_detach_cmd_t);
 static	int  tuninfo(dev_info_t *, ddi_info_cmd_t, void *, void **);
 static	int  tunopen(queue_t *, dev_t *, int, int, cred_t *);
-static	int  tunclose(queue_t *);
+static	int  tunclose(queue_t *, int, cred_t *);
 static	int  tunwput(queue_t *wq, mblk_t *mb);
 static	int  tunwsrv(queue_t *wq);
 
@@ -128,7 +128,10 @@ static struct cb_ops tun_cb_ops = {
   nochpoll,		/* cb_chpoll */
   ddi_prop_op,		/* cb_prop_op */
   &tun_info,		/* cb_stream */
-  D_NEW | D_MP | D_MTQPAIR | D_MTOUTPERIM | D_MTOCEXCL	/* cb_flag */
+  D_NEW | D_MP | D_MTQPAIR | D_MTOUTPERIM | D_MTOCEXCL,	/* cb_flag */
+  CB_REV,		/* cb_rev */
+  nodev,		/* cb_aread */
+  nodev			/* cb_awrite */
 };
 
 static	struct dev_ops tun_ops = {
@@ -264,6 +267,31 @@ static int tuninfo(dev_info_t *devi, ddi_info_cmd_t infocmd, void *arg, void **r
   return DDI_FAILURE;
 }
 
+/* Put a stream on the stream list of a PPA, unless it is already on it */
+static void tun_ppa_link(struct tunppa *ppa, struct tunstr *str)
+{
+  struct tunstr *tmp;
+
+  for(tmp = ppa->p_str; tmp; tmp = tmp->p_next)
+     if( tmp == str )
+        return;
+  str->p_next = ppa->p_str;
+  ppa->p_str = str;
+}
+
+/* Take a stream off the stream list of a PPA, if it is on it */
+static void tun_ppa_unlink(struct tunppa *ppa, struct tunstr *str)
+{
+  struct tunstr **prev, *tmp;
+
+  for(prev = &ppa->p_str; (tmp = *prev); prev = &tmp->p_next)
+     if( tmp == str ){
+        *prev = tmp->p_next;
+        tmp->p_next = NULL;
+        return;
+     }
+}
+
 static int tunopen(queue_t *rq, dev_t *dev, int flag, int sflag, cred_t *credp)
 {
   register struct tunstr *str, **prev;
@@ -301,7 +329,7 @@ static int tunopen(queue_t *rq, dev_t *dev, int flag, int sflag, cred_t *credp)
   return rc;
 }
 
-static int tunclose(queue_t *rq)
+static int tunclose(queue_t *rq, int flag, cred_t *credp)
 {
   struct tunstr **prev, *tmp, *str=(struct tunstr *)rq->q_ptr;
   struct tunppa *ppa;
@@ -315,7 +343,9 @@ static int tunclose(queue_t *rq)
   	DBG(CE_CONT,"tun: closing control str %p PPA %p\n", str, ppa);
 
 	/* Unlink all protocol Streams from the PPA */
-	for(tmp = ppa->p_str; tmp; tmp = tmp->p_next){
+	while( (tmp = ppa->p_str) ){
+	   ppa->p_str = tmp->p_next;
+	   tmp->p_next = NULL;
 	   flushq(WR(tmp->rq), FLUSHDATA);
            /* Just in case, change state to DL_UNATACHED */
            tmp->state = DL_UNATTACHED;
@@ -329,17 +359,17 @@ static int tunclose(queue_t *rq)
   	DBG(CE_CONT,"tun: PPA %p removed\n", ppa);
      } else {
 	/* Unlink Stream from the PPA list */
-	for(prev = &ppa->p_str; (tmp = *prev); prev = &tmp->p_next)
-     	   if( tmp==str ) break;
-        *prev = tmp->p_next;
+	tun_ppa_unlink(ppa, str);
   	DBG(CE_CONT,"tun: str %p detached from PPA %p\n", str, ppa);
      }
   }
 
   /* Unlink Stream from streams list and free it */
   for(prev = &tun_str; (tmp = *prev); prev = &tmp->s_next)
-     if( tmp==str ) break;
-  *prev = tmp->s_next;
+     if( tmp==str ){
+        *prev = tmp->s_next;
+        break;
+     }
   kmem_free((char *)str, sizeof(struct tunstr));
   rq->q_ptr = WR(rq)->q_ptr = NULL;
 
@@ -358,7 +388,7 @@ static void tuniocack(queue_t *wq, mblk_t *mp, int ack, int ret, int err)
 }
 
 /* Allocate new PPA */
-struct tunppa * tun_alloc_ppa(int id)
+static struct tunppa * tun_alloc_ppa(int id)
 {
   struct tunppa * ppa;
   register int i;
@@ -384,6 +414,31 @@ struct tunppa * tun_alloc_ppa(int id)
   return ppa;
 }
 
+/*
+ * Fetch the int argument of TUNNEWPPA and TUNSETPPA.  It arrives either
+ * through I_STR, as ioc_count bytes in b_cont, or as a transparent ioctl,
+ * ioctl(fd, TUNNEWPPA, unit), in which case the stream head passes the
+ * argument value itself as an intptr_t in b_cont.
+ */
+static int tun_ioc_getint(mblk_t *mp, int *valp)
+{
+  struct iocblk *ioc = (struct iocblk *)mp->b_rptr;
+  int err;
+
+  if( ioc->ioc_count == TRANSPARENT ){
+     if( mp->b_cont == NULL ||
+         MBLKL(mp->b_cont) < (intptr_t)sizeof(intptr_t) )
+        return EINVAL;
+     *valp = (int)*(intptr_t *)mp->b_cont->b_rptr;
+     return 0;
+  }
+
+  if( (err = miocpullup(mp, sizeof(int))) != 0 )
+     return err;
+  *valp = *(int *)mp->b_cont->b_rptr;
+  return 0;
+}
+
 /* Handle IOCTLs */
 static void tun_ioctl(queue_t *wq, mblk_t *mp)
 {
@@ -393,17 +448,25 @@ static void tun_ioctl(queue_t *wq, mblk_t *mp)
   int p;
   mblk_t *mopt;
   struct stroptions *sop;
+  int err;
 
   DBG(CE_CONT,"tun: tun_ioctl 0x%x\n", ioc->ioc_cmd);
   switch( ioc->ioc_cmd ){
      case TUNNEWPPA:
 	/* Allocate new PPA and assign control stream */
 
-        /* Reverted to original code */
-        p = *(int *)mp->b_cont->b_rptr;
-        /* p = -1; */
+	if( (err = tun_ioc_getint(mp, &p)) != 0 ){
+           tuniocack(wq, mp, M_IOCNAK, 0, err);
+	   return;
+	}
 
-	if( p < -1 || p > TUNMAXPPA){
+	/* The stream already controls or is attached to a PPA */
+	if( str->ppa ){
+           tuniocack(wq, mp, M_IOCNAK, 0, EINVAL);
+	   return;
+	}
+
+	if( p < -1 || p >= TUNMAXPPA){
            tuniocack(wq, mp, M_IOCNAK, 0, EINVAL);
 	   return;
 	}
@@ -443,8 +506,11 @@ static void tun_ioctl(queue_t *wq, mblk_t *mp)
 
      case TUNSETPPA:
 	/* Attach stream to a PPA */
-        p = *(int *)mp->b_cont->b_rptr;
-	if( p < 0 || p > TUNMAXPPA){
+	if( (err = tun_ioc_getint(mp, &p)) != 0 ){
+           tuniocack(wq, mp, M_IOCNAK, 0, err);
+	   return;
+	}
+	if( p < 0 || p >= TUNMAXPPA){
            tuniocack(wq, mp, M_IOCNAK, 0, EINVAL);
 	   return;
 	}
@@ -453,9 +519,17 @@ static void tun_ioctl(queue_t *wq, mblk_t *mp)
            tuniocack(wq, mp, M_IOCNAK, 0, ENODEV);
 	   break;
 	}
-	str->p_next = ppa->p_str;
-	ppa->p_str  = str;
 
+	/* A control stream can only join its own PPA */
+	if( (str->flags & TUN_CONTROL) && str->ppa != ppa ){
+           tuniocack(wq, mp, M_IOCNAK, 0, EINVAL);
+	   break;
+	}
+
+	/* Moving to another PPA: leave the old one first */
+	if( str->ppa && str->ppa != ppa )
+	   tun_ppa_unlink(str->ppa, str);
+	tun_ppa_link(ppa, str);
 	str->ppa = ppa;
 
         tuniocack(wq, mp, M_IOCACK, p, 0);
@@ -637,7 +711,7 @@ static void tun_attach_req(queue_t *wq, mblk_t *mp)
   p = dlp->attach_req.dl_ppa;
 
   /* Attach stream to a PPA */
-  if( p < 0 || p > TUNMAXPPA){
+  if( p < 0 || p >= TUNMAXPPA){
      tundlerrack(wq, mp, dlp->dl_primitive, DL_BADPPA, 0);
      return;
   }
@@ -646,9 +720,17 @@ static void tun_attach_req(queue_t *wq, mblk_t *mp)
      tundlerrack(wq, mp, dlp->dl_primitive, DL_BADPPA, 0);
      return;
   }
-  str->p_next = ppa->p_str;
-  ppa->p_str = str;
 
+  /* A control stream can only attach to its own PPA (tunctl does this) */
+  if( (str->flags & TUN_CONTROL) && str->ppa != ppa ){
+     tundlerrack(wq, mp, dlp->dl_primitive, DL_BADPPA, 0);
+     return;
+  }
+
+  /* Set by TUNSETPPA to another PPA: leave that one first */
+  if( str->ppa && str->ppa != ppa )
+     tun_ppa_unlink(str->ppa, str);
+  tun_ppa_link(ppa, str);
   str->ppa = ppa;
   str->state = DL_UNBOUND;
 
@@ -659,7 +741,7 @@ static void tun_attach_req(queue_t *wq, mblk_t *mp)
 
 static void tun_detach_req(queue_t *wq, mblk_t *mp)
 {
-  struct tunstr *tmp, **prev, *str = (struct tunstr *)wq->q_ptr;
+  struct tunstr *str = (struct tunstr *)wq->q_ptr;
   struct tunppa *ppa = str->ppa;
 
   DBG(CE_CONT,"tun: tun_detach_req %p\n", str);
@@ -675,12 +757,17 @@ static void tun_detach_req(queue_t *wq, mblk_t *mp)
   }
 
   /* Unlink from PPA list */
-  for(prev = &ppa->p_str; (tmp = *prev); prev = &tmp->p_next)
-     if( tmp == str ) break;
-  *prev = tmp->p_next;
+  if( ppa )
+     tun_ppa_unlink(ppa, str);
   DBG(CE_CONT,"tun: str %p detached from PPA %p\n", str, ppa);
 
-  str->ppa = NULL;
+  /*
+   * A control stream still owns its PPA after IP detaches from it
+   * (tunctl plumbs IP on the control stream).  The PPA is freed when
+   * the control stream closes, which needs str->ppa.
+   */
+  if( !(str->flags & TUN_CONTROL) )
+     str->ppa = NULL;
   str->state = DL_UNATTACHED;
 
   tundlokack(wq, mp, DL_DETACH_REQ);
@@ -839,7 +926,7 @@ static void tun_promiscoff_req(queue_t *wq, mblk_t *mp)
   tundlokack(wq, mp, DL_PROMISCOFF_REQ);
 }
 
-void tun_physaddr_req(queue_t *wq, mblk_t *mp)
+static void tun_physaddr_req(queue_t *wq, mblk_t *mp)
 {
   union   DL_primitives   *dlp;
   int size;
@@ -1155,7 +1242,7 @@ static void tun_enabmulti_req(queue_t *q, mblk_t *mp)
  *
  * Always return DL_OK_ACK
  *****************************************************************************/
-void static tun_disabmulti_req(queue_t *q, mblk_t *mp)
+static void tun_disabmulti_req(queue_t *q, mblk_t *mp)
 {
     tundlokack(q, mp, DL_DISABMULTI_REQ);
     return;
