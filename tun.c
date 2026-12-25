@@ -1264,6 +1264,9 @@ static void tun_frame(queue_t *wq, mblk_t *mp, int q)
       * is not modified until the loop is done, the copies are. */
      last = NULL;
      for( tmp=ppa->p_str; tmp; tmp = tmp->p_next ){
+        /* Promiscuous streams got their copy above */
+        if( SNIFFER(tmp->flags) )
+           continue;
 #ifdef TUNTAP_TAP
         /* Check if frame is eligible for the Protocol stream */
          if( tun_frame_is_eligible((struct ether_header *)mp->b_rptr, tmp) == 0)
