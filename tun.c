@@ -267,6 +267,26 @@ static int tuninfo(dev_info_t *devi, ddi_info_cmd_t infocmd, void *arg, void **r
   return DDI_FAILURE;
 }
 
+/* Put a stream on the stream list of a PPA */
+static void tun_ppa_link(struct tunppa *ppa, struct tunstr *str)
+{
+  str->p_next = ppa->p_str;
+  ppa->p_str = str;
+}
+
+/* Take a stream off the stream list of a PPA, if it is on it */
+static void tun_ppa_unlink(struct tunppa *ppa, struct tunstr *str)
+{
+  struct tunstr **prev, *tmp;
+
+  for(prev = &ppa->p_str; (tmp = *prev); prev = &tmp->p_next)
+     if( tmp == str ){
+        *prev = tmp->p_next;
+        tmp->p_next = NULL;
+        return;
+     }
+}
+
 static int tunopen(queue_t *rq, dev_t *dev, int flag, int sflag, cred_t *credp)
 {
   register struct tunstr *str, **prev;
@@ -318,7 +338,9 @@ static int tunclose(queue_t *rq, int flag, cred_t *credp)
   	DBG(CE_CONT,"tun: closing control str %p PPA %p\n", str, ppa);
 
 	/* Unlink all protocol Streams from the PPA */
-	for(tmp = ppa->p_str; tmp; tmp = tmp->p_next){
+	while( (tmp = ppa->p_str) ){
+	   ppa->p_str = tmp->p_next;
+	   tmp->p_next = NULL;
 	   flushq(WR(tmp->rq), FLUSHDATA);
            /* Just in case, change state to DL_UNATACHED */
            tmp->state = DL_UNATTACHED;
@@ -332,17 +354,17 @@ static int tunclose(queue_t *rq, int flag, cred_t *credp)
   	DBG(CE_CONT,"tun: PPA %p removed\n", ppa);
      } else {
 	/* Unlink Stream from the PPA list */
-	for(prev = &ppa->p_str; (tmp = *prev); prev = &tmp->p_next)
-     	   if( tmp==str ) break;
-        *prev = tmp->p_next;
+	tun_ppa_unlink(ppa, str);
   	DBG(CE_CONT,"tun: str %p detached from PPA %p\n", str, ppa);
      }
   }
 
   /* Unlink Stream from streams list and free it */
   for(prev = &tun_str; (tmp = *prev); prev = &tmp->s_next)
-     if( tmp==str ) break;
-  *prev = tmp->s_next;
+     if( tmp==str ){
+        *prev = tmp->s_next;
+        break;
+     }
   kmem_free((char *)str, sizeof(struct tunstr));
   rq->q_ptr = WR(rq)->q_ptr = NULL;
 
@@ -486,9 +508,7 @@ static void tun_ioctl(queue_t *wq, mblk_t *mp)
            tuniocack(wq, mp, M_IOCNAK, 0, ENODEV);
 	   break;
 	}
-	str->p_next = ppa->p_str;
-	ppa->p_str  = str;
-
+	tun_ppa_link(ppa, str);
 	str->ppa = ppa;
 
         tuniocack(wq, mp, M_IOCACK, p, 0);
@@ -679,9 +699,7 @@ static void tun_attach_req(queue_t *wq, mblk_t *mp)
      tundlerrack(wq, mp, dlp->dl_primitive, DL_BADPPA, 0);
      return;
   }
-  str->p_next = ppa->p_str;
-  ppa->p_str = str;
-
+  tun_ppa_link(ppa, str);
   str->ppa = ppa;
   str->state = DL_UNBOUND;
 
@@ -692,7 +710,7 @@ static void tun_attach_req(queue_t *wq, mblk_t *mp)
 
 static void tun_detach_req(queue_t *wq, mblk_t *mp)
 {
-  struct tunstr *tmp, **prev, *str = (struct tunstr *)wq->q_ptr;
+  struct tunstr *str = (struct tunstr *)wq->q_ptr;
   struct tunppa *ppa = str->ppa;
 
   DBG(CE_CONT,"tun: tun_detach_req %p\n", str);
@@ -708,9 +726,8 @@ static void tun_detach_req(queue_t *wq, mblk_t *mp)
   }
 
   /* Unlink from PPA list */
-  for(prev = &ppa->p_str; (tmp = *prev); prev = &tmp->p_next)
-     if( tmp == str ) break;
-  *prev = tmp->p_next;
+  if( ppa )
+     tun_ppa_unlink(ppa, str);
   DBG(CE_CONT,"tun: str %p detached from PPA %p\n", str, ppa);
 
   str->ppa = NULL;
