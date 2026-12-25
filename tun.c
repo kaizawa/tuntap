@@ -573,7 +573,6 @@ static void tunerr(queue_t *wq, int error)
   mp->b_datap->db_type = M_ERROR;
   mp->b_rptr = mp->b_datap->db_base;
   mp->b_wptr = mp->b_rptr + 1;
-  *(int32_t *)mp->b_rptr = -1;
   *mp->b_rptr = (uint8_t)error;
 
   qreply(wq, mp);
@@ -586,6 +585,10 @@ static mblk_t *tunchmsg(mblk_t *mp, int size, uint8_t type, int32_t prim)
 	freemsg(mp);
      if( !(mp = allocb(size, BPRI_LO)) )
         return NULL;
+  } else if( mp->b_cont ){
+     /* The reply is just this block; drop data attached to the request */
+     freemsg(mp->b_cont);
+     mp->b_cont = NULL;
   }
 
   mp->b_datap->db_type = type;
@@ -956,8 +959,10 @@ static void tun_physaddr_req(queue_t *wq, mblk_t *mp)
   }
 
   size = sizeof(dl_phys_addr_ack_t) + ETHERADDRL;
-  if( !(mp = tunchmsg(mp, size, M_PCPROTO, DL_PHYS_ADDR_ACK)) )
+  if( !(mp = tunchmsg(mp, size, M_PCPROTO, DL_PHYS_ADDR_ACK)) ){
+     tunerr(wq, ENOSR);
      return;
+  }
   dlp = (union DL_primitives *)mp->b_rptr;
   dlp->physaddr_ack.dl_addr_length = ETHERADDRL;
   dlp->physaddr_ack.dl_addr_offset = sizeof(dl_phys_addr_ack_t);
