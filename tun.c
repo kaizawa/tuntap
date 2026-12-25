@@ -782,7 +782,7 @@ static void tun_detach_req(queue_t *wq, mblk_t *mp)
 
 static void tun_bind_req(queue_t *wq, mblk_t *mp)
 {
-  static struct tundladdr dladdr;
+  struct tundladdr dladdr;
   union  DL_primitives  *dlp;
   struct tunstr *str;
   int size, xidtest;
@@ -826,6 +826,7 @@ static void tun_bind_req(queue_t *wq, mblk_t *mp)
 
   DBG(CE_CONT,"tun: str %p bound to sap %d\n", str, sap);
 
+  bzero(&dladdr, sizeof(dladdr));
   dladdr.sap = sap;
 #ifdef TUNTAP_TAP
   bcopy(&ppa->etheraddr, &dladdr.etheraddr, ETHERADDRL);
