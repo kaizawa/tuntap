@@ -1151,14 +1151,27 @@ static mblk_t * tun_eth_hdr(mblk_t *mp, int type)
 
   DBG(CE_CONT,"tun: tun_eht_hdr \n");
 
-  /* Allocate new mblk */
   size = sizeof(struct ether_header);
-  if( !(nmp = allocb(size, BPRI_LO)) ){
-     freemsg(mp);
-     return NULL;
+  if( DB_TYPE(mp) == M_DATA && DB_REF(mp) == 1 &&
+      mp->b_datap->db_frtnp == NULL &&
+      mp->b_rptr - mp->b_datap->db_base >= size ){
+     /*
+      * Nobody else references this buffer and it is not an esballoc()
+      * one, so the headroom in front of the data is ours: put the header
+      * there.  IP leaves room in front of the packets it sends.
+      */
+     mp->b_rptr -= size;
+     nmp = mp;
+  } else {
+     /* Allocate new mblk */
+     if( !(nmp = allocb(size, BPRI_LO)) ){
+        freemsg(mp);
+        return NULL;
+     }
+     DB_TYPE(nmp) = (uint8_t)M_DATA;
+     nmp->b_wptr += size;
+     nmp->b_cont = mp;
   }
-  DB_TYPE(nmp) = (uint8_t)M_DATA;
-  nmp->b_wptr += sizeof(struct ether_header);
 #ifdef TUNTAP_TAP
   ether_header = (struct ether_header *)nmp->b_rptr;
   bcopy((char *)&dest_addr, (char *)&ether_header->ether_dhost, ETHERADDRL);
@@ -1168,7 +1181,6 @@ static mblk_t * tun_eth_hdr(mblk_t *mp, int type)
   bzero(nmp->b_rptr, sizeof(struct ether_header));
   ((struct ether_header *)nmp->b_rptr)->ether_type = htons(type);
 #endif
-  nmp->b_cont = mp;
   return nmp;
 
 }
