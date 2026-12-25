@@ -54,7 +54,7 @@ static	int  tunattach(dev_info_t *, ddi_attach_cmd_t);
 static	int  tundetach(dev_info_t *, ddi_detach_cmd_t);
 static	int  tuninfo(dev_info_t *, ddi_info_cmd_t, void *, void **);
 static	int  tunopen(queue_t *, dev_t *, int, int, cred_t *);
-static	int  tunclose(queue_t *);
+static	int  tunclose(queue_t *, int, cred_t *);
 static	int  tunwput(queue_t *wq, mblk_t *mb);
 static	int  tunwsrv(queue_t *wq);
 
@@ -66,6 +66,13 @@ static int tun_msg_len(mblk_t *mp);
 static void tun_generate_mac_addr(void);
 #elif defined(TUNTAP_TUN)
 static mblk_t *tun_eth_hdr(mblk_t *mp, int type);
+#endif
+
+/* Bytes of link header tun_frame() parses in the first mblk of a frame */
+#ifdef TUNTAP_TAP
+#define TUN_HDR_LEN	sizeof(struct ether_header)
+#elif defined(TUNTAP_TUN)
+#define TUN_HDR_LEN	1	/* the IP version nibble */
 #endif
 
 #ifdef TUNTAP_TAP
@@ -128,7 +135,10 @@ static struct cb_ops tun_cb_ops = {
   nochpoll,		/* cb_chpoll */
   ddi_prop_op,		/* cb_prop_op */
   &tun_info,		/* cb_stream */
-  D_NEW | D_MP | D_MTQPAIR | D_MTOUTPERIM | D_MTOCEXCL	/* cb_flag */
+  D_NEW | D_MP | D_MTQPAIR | D_MTOUTPERIM | D_MTOCEXCL,	/* cb_flag */
+  CB_REV,		/* cb_rev */
+  nodev,		/* cb_aread */
+  nodev			/* cb_awrite */
 };
 
 static	struct dev_ops tun_ops = {
@@ -230,8 +240,12 @@ static int tundetach(dev_info_t *dev, ddi_detach_cmd_t cmd)
   DBG(CE_CONT,"tun: tundetach\n");
 
   if( cmd == DDI_DETACH ){
+     /* Streams are still open: the driver cannot go away */
+     if( tun_str != NULL )
+        return (DDI_FAILURE);
      ddi_prop_remove_all(dev);
      ddi_remove_minor_node(dev, NULL);
+     tun_dev = NULL;
      return (DDI_SUCCESS);
   } else if( (cmd == DDI_SUSPEND)
 #ifndef SOL11             
@@ -248,20 +262,49 @@ static int tundetach(dev_info_t *dev, ddi_detach_cmd_t cmd)
  */
 static int tuninfo(dev_info_t *devi, ddi_info_cmd_t infocmd, void *arg, void **result)
 {
-  dev_t dev = (dev_t)arg;
-
   DBG(CE_CONT,"tun: tuninfo\n");
 
+  /*
+   * There is a single instance, 0.  Minor numbers are handed out per
+   * stream by tunopen() and are not instance numbers.
+   */
   switch( infocmd ){
      case DDI_INFO_DEVT2DEVINFO:
+	if( tun_dev == NULL )
+	   return DDI_FAILURE;
 	*result = tun_dev;
 	return DDI_SUCCESS;
 
      case DDI_INFO_DEVT2INSTANCE:
-	*result = (void *)(intptr_t) getminor(dev);
+	*result = (void *)0;
 	return DDI_SUCCESS;
   }
   return DDI_FAILURE;
+}
+
+/* Put a stream on the stream list of a PPA, unless it is already on it */
+static void tun_ppa_link(struct tunppa *ppa, struct tunstr *str)
+{
+  struct tunstr *tmp;
+
+  for(tmp = ppa->p_str; tmp; tmp = tmp->p_next)
+     if( tmp == str )
+        return;
+  str->p_next = ppa->p_str;
+  ppa->p_str = str;
+}
+
+/* Take a stream off the stream list of a PPA, if it is on it */
+static void tun_ppa_unlink(struct tunppa *ppa, struct tunstr *str)
+{
+  struct tunstr **prev, *tmp;
+
+  for(prev = &ppa->p_str; (tmp = *prev); prev = &tmp->p_next)
+     if( tmp == str ){
+        *prev = tmp->p_next;
+        tmp->p_next = NULL;
+        return;
+     }
 }
 
 static int tunopen(queue_t *rq, dev_t *dev, int flag, int sflag, cred_t *credp)
@@ -281,8 +324,13 @@ static int tunopen(queue_t *rq, dev_t *dev, int flag, int sflag, cred_t *credp)
         minordev++;
      }
      *dev = makedevice(getmajor(*dev), minordev);
-  } else
+  } else {
      minordev = getminor(*dev);
+     /* Keep tun_str sorted by minor number, the clone case relies on it */
+     for(; (str = *prev); prev = &str->s_next)
+        if(minordev < str->minor)
+           break;
+  }
 
   if( !rq->q_ptr ){
      str = (struct tunstr *)kmem_zalloc(sizeof(struct tunstr), KM_SLEEP);
@@ -301,7 +349,7 @@ static int tunopen(queue_t *rq, dev_t *dev, int flag, int sflag, cred_t *credp)
   return rc;
 }
 
-static int tunclose(queue_t *rq)
+static int tunclose(queue_t *rq, int flag, cred_t *credp)
 {
   struct tunstr **prev, *tmp, *str=(struct tunstr *)rq->q_ptr;
   struct tunppa *ppa;
@@ -315,7 +363,9 @@ static int tunclose(queue_t *rq)
   	DBG(CE_CONT,"tun: closing control str %p PPA %p\n", str, ppa);
 
 	/* Unlink all protocol Streams from the PPA */
-	for(tmp = ppa->p_str; tmp; tmp = tmp->p_next){
+	while( (tmp = ppa->p_str) ){
+	   ppa->p_str = tmp->p_next;
+	   tmp->p_next = NULL;
 	   flushq(WR(tmp->rq), FLUSHDATA);
            /* Just in case, change state to DL_UNATACHED */
            tmp->state = DL_UNATTACHED;
@@ -329,17 +379,17 @@ static int tunclose(queue_t *rq)
   	DBG(CE_CONT,"tun: PPA %p removed\n", ppa);
      } else {
 	/* Unlink Stream from the PPA list */
-	for(prev = &ppa->p_str; (tmp = *prev); prev = &tmp->p_next)
-     	   if( tmp==str ) break;
-        *prev = tmp->p_next;
+	tun_ppa_unlink(ppa, str);
   	DBG(CE_CONT,"tun: str %p detached from PPA %p\n", str, ppa);
      }
   }
 
   /* Unlink Stream from streams list and free it */
   for(prev = &tun_str; (tmp = *prev); prev = &tmp->s_next)
-     if( tmp==str ) break;
-  *prev = tmp->s_next;
+     if( tmp==str ){
+        *prev = tmp->s_next;
+        break;
+     }
   kmem_free((char *)str, sizeof(struct tunstr));
   rq->q_ptr = WR(rq)->q_ptr = NULL;
 
@@ -358,7 +408,7 @@ static void tuniocack(queue_t *wq, mblk_t *mp, int ack, int ret, int err)
 }
 
 /* Allocate new PPA */
-struct tunppa * tun_alloc_ppa(int id)
+static struct tunppa * tun_alloc_ppa(int id)
 {
   struct tunppa * ppa;
   register int i;
@@ -372,16 +422,51 @@ struct tunppa * tun_alloc_ppa(int id)
      if( id == -1 )
 	return NULL;
   }
-  ppa = (struct tunppa *)kmem_zalloc(sizeof(struct tunppa), KM_SLEEP);
+  /*
+   * Called from tun_ioctl() under qwriter(PERIM_OUTER): sleeping here
+   * would stall every tun stream in the system.
+   */
+  if( !(ppa = (struct tunppa *)kmem_zalloc(sizeof(struct tunppa), KM_NOSLEEP)) )
+     return NULL;
   ppa->id = id;
   tun_ppa[id] = ppa;
 
 #ifdef TUNTAP_TAP
-  /* Copy local mac address and use it for this ppa */
+  /*
+   * Copy local mac address and use it for this ppa.  Mix in the unit
+   * number so that tap interfaces do not share a MAC address; unit 0
+   * keeps the base address.
+   */
   bcopy(&localmacaddr, &ppa->etheraddr, ETHERADDRL);
+  ppa->etheraddr.ether_addr_octet[5] ^= (uchar_t)id;
 #endif
 
   return ppa;
+}
+
+/*
+ * Fetch the int argument of TUNNEWPPA and TUNSETPPA.  It arrives either
+ * through I_STR, as ioc_count bytes in b_cont, or as a transparent ioctl,
+ * ioctl(fd, TUNNEWPPA, unit), in which case the stream head passes the
+ * argument value itself as an intptr_t in b_cont.
+ */
+static int tun_ioc_getint(mblk_t *mp, int *valp)
+{
+  struct iocblk *ioc = (struct iocblk *)mp->b_rptr;
+  int err;
+
+  if( ioc->ioc_count == TRANSPARENT ){
+     if( mp->b_cont == NULL ||
+         MBLKL(mp->b_cont) < (intptr_t)sizeof(intptr_t) )
+        return EINVAL;
+     *valp = (int)*(intptr_t *)mp->b_cont->b_rptr;
+     return 0;
+  }
+
+  if( (err = miocpullup(mp, sizeof(int))) != 0 )
+     return err;
+  *valp = *(int *)mp->b_cont->b_rptr;
+  return 0;
 }
 
 /* Handle IOCTLs */
@@ -393,17 +478,25 @@ static void tun_ioctl(queue_t *wq, mblk_t *mp)
   int p;
   mblk_t *mopt;
   struct stroptions *sop;
+  int err;
 
   DBG(CE_CONT,"tun: tun_ioctl 0x%x\n", ioc->ioc_cmd);
   switch( ioc->ioc_cmd ){
      case TUNNEWPPA:
 	/* Allocate new PPA and assign control stream */
 
-        /* Reverted to original code */
-        p = *(int *)mp->b_cont->b_rptr;
-        /* p = -1; */
+	if( (err = tun_ioc_getint(mp, &p)) != 0 ){
+           tuniocack(wq, mp, M_IOCNAK, 0, err);
+	   return;
+	}
 
-	if( p < -1 || p > TUNMAXPPA){
+	/* The stream already controls or is attached to a PPA */
+	if( str->ppa ){
+           tuniocack(wq, mp, M_IOCNAK, 0, EINVAL);
+	   return;
+	}
+
+	if( p < -1 || p >= TUNMAXPPA){
            tuniocack(wq, mp, M_IOCNAK, 0, EINVAL);
 	   return;
 	}
@@ -413,7 +506,17 @@ static void tun_ioctl(queue_t *wq, mblk_t *mp)
 	   return;
 	}
 
+        /*
+         * Allocate the M_SETOPTS first: once the PPA is in tun_ppa[]
+         * there is no way back.
+         */
+        if( !(mopt = allocb(sizeof(struct stroptions), BPRI_LO)) ){
+            tuniocack(wq, mp, M_IOCNAK, 0, ENOMEM);
+            return;
+        }
+
 	if( !(ppa = tun_alloc_ppa(p)) ){
+           freemsg(mopt);
            tuniocack(wq, mp, M_IOCNAK, 0, ENOMEM);
 	   return;
 	}
@@ -422,10 +525,6 @@ static void tun_ioctl(queue_t *wq, mblk_t *mp)
   	ppa->rq = str->rq;
 
         /* Set High Water Mark of STREAM head */
-        if( !(mopt = allocb(sizeof(struct stroptions), BPRI_LO)) ){
-            tuniocack(wq, mp, M_IOCNAK, 0, ENOMEM);
-            return;
-        }
         mopt->b_datap->db_type = M_SETOPTS;
         mopt->b_wptr += sizeof(struct stroptions);
         sop = (struct stroptions *)mopt->b_rptr;
@@ -443,8 +542,11 @@ static void tun_ioctl(queue_t *wq, mblk_t *mp)
 
      case TUNSETPPA:
 	/* Attach stream to a PPA */
-        p = *(int *)mp->b_cont->b_rptr;
-	if( p < 0 || p > TUNMAXPPA){
+	if( (err = tun_ioc_getint(mp, &p)) != 0 ){
+           tuniocack(wq, mp, M_IOCNAK, 0, err);
+	   return;
+	}
+	if( p < 0 || p >= TUNMAXPPA){
            tuniocack(wq, mp, M_IOCNAK, 0, EINVAL);
 	   return;
 	}
@@ -453,9 +555,17 @@ static void tun_ioctl(queue_t *wq, mblk_t *mp)
            tuniocack(wq, mp, M_IOCNAK, 0, ENODEV);
 	   break;
 	}
-	str->p_next = ppa->p_str;
-	ppa->p_str  = str;
 
+	/* A control stream can only join its own PPA */
+	if( (str->flags & TUN_CONTROL) && str->ppa != ppa ){
+           tuniocack(wq, mp, M_IOCNAK, 0, EINVAL);
+	   break;
+	}
+
+	/* Moving to another PPA: leave the old one first */
+	if( str->ppa && str->ppa != ppa )
+	   tun_ppa_unlink(str->ppa, str);
+	tun_ppa_link(ppa, str);
 	str->ppa = ppa;
 
         tuniocack(wq, mp, M_IOCACK, p, 0);
@@ -492,7 +602,6 @@ static void tunerr(queue_t *wq, int error)
   mp->b_datap->db_type = M_ERROR;
   mp->b_rptr = mp->b_datap->db_base;
   mp->b_wptr = mp->b_rptr + 1;
-  *(int32_t *)mp->b_rptr = -1;
   *mp->b_rptr = (uint8_t)error;
 
   qreply(wq, mp);
@@ -505,6 +614,10 @@ static mblk_t *tunchmsg(mblk_t *mp, int size, uint8_t type, int32_t prim)
 	freemsg(mp);
      if( !(mp = allocb(size, BPRI_LO)) )
         return NULL;
+  } else if( mp->b_cont ){
+     /* The reply is just this block; drop data attached to the request */
+     freemsg(mp->b_cont);
+     mp->b_cont = NULL;
   }
 
   mp->b_datap->db_type = type;
@@ -637,7 +750,7 @@ static void tun_attach_req(queue_t *wq, mblk_t *mp)
   p = dlp->attach_req.dl_ppa;
 
   /* Attach stream to a PPA */
-  if( p < 0 || p > TUNMAXPPA){
+  if( p < 0 || p >= TUNMAXPPA){
      tundlerrack(wq, mp, dlp->dl_primitive, DL_BADPPA, 0);
      return;
   }
@@ -646,9 +759,17 @@ static void tun_attach_req(queue_t *wq, mblk_t *mp)
      tundlerrack(wq, mp, dlp->dl_primitive, DL_BADPPA, 0);
      return;
   }
-  str->p_next = ppa->p_str;
-  ppa->p_str = str;
 
+  /* A control stream can only attach to its own PPA (tunctl does this) */
+  if( (str->flags & TUN_CONTROL) && str->ppa != ppa ){
+     tundlerrack(wq, mp, dlp->dl_primitive, DL_BADPPA, 0);
+     return;
+  }
+
+  /* Set by TUNSETPPA to another PPA: leave that one first */
+  if( str->ppa && str->ppa != ppa )
+     tun_ppa_unlink(str->ppa, str);
+  tun_ppa_link(ppa, str);
   str->ppa = ppa;
   str->state = DL_UNBOUND;
 
@@ -659,7 +780,7 @@ static void tun_attach_req(queue_t *wq, mblk_t *mp)
 
 static void tun_detach_req(queue_t *wq, mblk_t *mp)
 {
-  struct tunstr *tmp, **prev, *str = (struct tunstr *)wq->q_ptr;
+  struct tunstr *str = (struct tunstr *)wq->q_ptr;
   struct tunppa *ppa = str->ppa;
 
   DBG(CE_CONT,"tun: tun_detach_req %p\n", str);
@@ -675,12 +796,17 @@ static void tun_detach_req(queue_t *wq, mblk_t *mp)
   }
 
   /* Unlink from PPA list */
-  for(prev = &ppa->p_str; (tmp = *prev); prev = &tmp->p_next)
-     if( tmp == str ) break;
-  *prev = tmp->p_next;
+  if( ppa )
+     tun_ppa_unlink(ppa, str);
   DBG(CE_CONT,"tun: str %p detached from PPA %p\n", str, ppa);
 
-  str->ppa = NULL;
+  /*
+   * A control stream still owns its PPA after IP detaches from it
+   * (tunctl plumbs IP on the control stream).  The PPA is freed when
+   * the control stream closes, which needs str->ppa.
+   */
+  if( !(str->flags & TUN_CONTROL) )
+     str->ppa = NULL;
   str->state = DL_UNATTACHED;
 
   tundlokack(wq, mp, DL_DETACH_REQ);
@@ -688,7 +814,7 @@ static void tun_detach_req(queue_t *wq, mblk_t *mp)
 
 static void tun_bind_req(queue_t *wq, mblk_t *mp)
 {
-  static struct tundladdr dladdr;
+  struct tundladdr dladdr;
   union  DL_primitives  *dlp;
   struct tunstr *str;
   int size, xidtest;
@@ -732,6 +858,7 @@ static void tun_bind_req(queue_t *wq, mblk_t *mp)
 
   DBG(CE_CONT,"tun: str %p bound to sap %d\n", str, sap);
 
+  bzero(&dladdr, sizeof(dladdr));
   dladdr.sap = sap;
 #ifdef TUNTAP_TAP
   bcopy(&ppa->etheraddr, &dladdr.etheraddr, ETHERADDRL);
@@ -839,7 +966,7 @@ static void tun_promiscoff_req(queue_t *wq, mblk_t *mp)
   tundlokack(wq, mp, DL_PROMISCOFF_REQ);
 }
 
-void tun_physaddr_req(queue_t *wq, mblk_t *mp)
+static void tun_physaddr_req(queue_t *wq, mblk_t *mp)
 {
   union   DL_primitives   *dlp;
   int size;
@@ -861,8 +988,10 @@ void tun_physaddr_req(queue_t *wq, mblk_t *mp)
   }
 
   size = sizeof(dl_phys_addr_ack_t) + ETHERADDRL;
-  if( !(mp = tunchmsg(mp, size, M_PCPROTO, DL_PHYS_ADDR_ACK)) )
+  if( !(mp = tunchmsg(mp, size, M_PCPROTO, DL_PHYS_ADDR_ACK)) ){
+     tunerr(wq, ENOSR);
      return;
+  }
   dlp = (union DL_primitives *)mp->b_rptr;
   dlp->physaddr_ack.dl_addr_length = ETHERADDRL;
   dlp->physaddr_ack.dl_addr_offset = sizeof(dl_phys_addr_ack_t);
@@ -883,6 +1012,7 @@ static void tun_unitdata_req(queue_t *wq, mblk_t *mp)
   dl_unitdata_req_t *dl_unitdata_req;
   struct tundladdr *dla;
   u_short  type;
+  t_uscalar_t off;
 #endif
 
   DBG(CE_CONT,"tun: tun_unitdata_req str %p data %lu\n", str, (ulong_t)msgdsize(mp));
@@ -898,8 +1028,19 @@ static void tun_unitdata_req(queue_t *wq, mblk_t *mp)
 
 #ifdef TUNTAP_TAP
   /* Add ethernet header, in the case of TAP driver */
+  if( MBLKL(mp) < (intptr_t)DL_UNITDATA_REQ_SIZE ){
+     tundlerrack(wq, mp, DL_UNITDATA_REQ, DL_BADPRIM, 0);
+     return;
+  }
   dl_unitdata_req = (dl_unitdata_req_t *)mp->b_rptr;
-  dla = (struct tundladdr *)((char *)dl_unitdata_req + dl_unitdata_req->dl_dest_addr_offset);
+
+  /* The destination MAC address must lie within the message */
+  off = dl_unitdata_req->dl_dest_addr_offset;
+  if( off > MBLKL(mp) || MBLKL(mp) - off < ETHERADDRL ){
+     tundlerrack(wq, mp, DL_UNITDATA_REQ, DL_BADADDR, 0);
+     return;
+  }
+  dla = (struct tundladdr *)((char *)dl_unitdata_req + off);
 
   /*
    * In general idea, SAP value should be taken from DLSAP address given as a
@@ -1030,7 +1171,18 @@ static void tun_frame(queue_t *wq, mblk_t *mp, int q)
   u_short type = 0; /* In TAP mode, it only gets passed to tun_initdata_ind(), which ignores it */
 #if defined(TUNTAP_TUN)
   unsigned char ip_v; /* IP version */
+#endif
 
+  /*
+   * Below we look at the Ethernet header (TAP) or the IP version (TUN),
+   * so it has to be in the first mblk.  Drop runt frames.
+   */
+  if( MBLKL(mp) < (intptr_t)TUN_HDR_LEN && !pullupmsg(mp, TUN_HDR_LEN) ){
+     freemsg(mp);
+     return;
+  }
+
+#if defined(TUNTAP_TUN)
   ip_v = mp->b_rptr[0] >> 4;
   if(ip_v == 6)
      type = ETHERTYPE_IPV6;
@@ -1131,6 +1283,20 @@ tun_set_physaddr_req(queue_t *wq, mblk_t *mp)
 
   DBG(CE_CONT,"tun: tun_set_physaddr_req \n");
 
+  /*
+   * The address is taken from right after the primitive, where libdlpi
+   * (and so ifconfig ether) puts it, as before.
+   */
+  if( MBLKL(mp) < (intptr_t)(DL_SET_PHYS_ADDR_REQ_SIZE + ETHERADDRL) ){
+     tundlerrack(wq, mp, DL_SET_PHYS_ADDR_REQ, DL_BADPRIM, 0);
+     return;
+  }
+
+  if( ppa == NULL ){
+     tundlerrack(wq, mp, DL_SET_PHYS_ADDR_REQ, DL_OUTSTATE, 0);
+     return;
+  }
+
   dl_set_phys_addr_req = (dl_set_phys_addr_req_t *)mp->b_rptr;
 
   bcopy((char *)dl_set_phys_addr_req + sizeof (dl_set_phys_addr_req_t), ppa->etheraddr.ether_addr_octet, ETHERADDRL);
@@ -1155,7 +1321,7 @@ static void tun_enabmulti_req(queue_t *q, mblk_t *mp)
  *
  * Always return DL_OK_ACK
  *****************************************************************************/
-void static tun_disabmulti_req(queue_t *q, mblk_t *mp)
+static void tun_disabmulti_req(queue_t *q, mblk_t *mp)
 {
     tundlokack(q, mp, DL_DISABMULTI_REQ);
     return;
@@ -1346,6 +1512,11 @@ static int tunwput(queue_t *wq, mblk_t *mp)
 
      case M_PROTO:
      case M_PCPROTO:
+        /* Too short to hold a DLPI primitive */
+        if( MBLKL(mp) < (intptr_t)sizeof(t_uscalar_t) ){
+           freemsg(mp);
+           break;
+        }
         dlp = (union DL_primitives *)mp->b_rptr;
         prim = dlp->dl_primitive;
 
