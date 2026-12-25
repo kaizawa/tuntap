@@ -71,6 +71,8 @@ static mblk_t *tun_eth_hdr(mblk_t *mp, int type);
 /* Bytes of link header tun_frame() parses in the first mblk of a frame */
 #ifdef TUNTAP_TAP
 #define TUN_HDR_LEN	sizeof(struct ether_header)
+/* Write offset that 4-byte aligns what follows a 14-byte Ethernet header */
+#define TUN_WROFF	2
 #elif defined(TUNTAP_TUN)
 #define TUN_HDR_LEN	1	/* the IP version nibble */
 #endif
@@ -530,6 +532,16 @@ static void tun_ioctl(queue_t *wq, mblk_t *mp)
         sop = (struct stroptions *)mopt->b_rptr;
         sop->so_flags = SO_HIWAT;
         sop->so_hiwat = TUN_SO_HIWAT;
+#ifdef TUNTAP_TAP
+        /*
+         * Have the stream head start written frames TUN_WROFF bytes
+         * into the buffer, so that the IP header after the Ethernet
+         * header is aligned when IP gets it.  IP copies the whole
+         * packet into a new buffer otherwise (ip_check_and_align_header).
+         */
+        sop->so_flags |= SO_WROFF;
+        sop->so_wroff = TUN_WROFF;
+#endif
         putnext(ppa->rq, mopt);        
 
 	str->ppa = ppa;
