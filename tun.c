@@ -35,6 +35,8 @@
 #include <sys/errno.h>
 #include <sys/strsun.h>
 #include <sys/byteorder.h>
+#include <sys/cred.h>
+#include <sys/zone.h>
 
 #include <sys/ddi.h>
 #include <sys/sunddi.h>
@@ -347,6 +349,7 @@ static int tunopen(queue_t *rq, dev_t *dev, int flag, int sflag, cred_t *credp)
      str->rq = rq;
      str->minor = minordev;
      str->state = DL_UNATTACHED;
+     str->zoneid = crgetzoneid(credp);
 
      str->s_next = *prev;
      *prev = str;
@@ -479,6 +482,21 @@ static int tun_ioc_getint(mblk_t *mp, int *valp)
   return 0;
 }
 
+/*
+ * Find the PPA a stream asks to attach to.  A stream opened in a
+ * non-global zone only sees the PPAs created in that zone, so that it
+ * cannot read or inject another zone's tunnel traffic.  The global
+ * zone sees all of them, as before.
+ */
+static struct tunppa *tun_find_ppa(struct tunstr *str, int p)
+{
+  struct tunppa *ppa = tun_ppa[p];
+
+  if( ppa && str->zoneid != GLOBAL_ZONEID && ppa->zoneid != str->zoneid )
+     return NULL;
+  return ppa;
+}
+
 /* Handle IOCTLs */
 static void tun_ioctl(queue_t *wq, mblk_t *mp)
 {
@@ -533,6 +551,7 @@ static void tun_ioctl(queue_t *wq, mblk_t *mp)
 
 	/* Control Stream RQ */
   	ppa->rq = str->rq;
+	ppa->zoneid = str->zoneid;
 
         /* Set High Water Mark of STREAM head */
         mopt->b_datap->db_type = M_SETOPTS;
@@ -571,7 +590,7 @@ static void tun_ioctl(queue_t *wq, mblk_t *mp)
 	   return;
 	}
 
-	if( !(ppa = tun_ppa[p]) ){
+	if( !(ppa = tun_find_ppa(str, p)) ){
            tuniocack(wq, mp, M_IOCNAK, 0, ENODEV);
 	   break;
 	}
@@ -775,7 +794,7 @@ static void tun_attach_req(queue_t *wq, mblk_t *mp)
      return;
   }
 
-  if( !(ppa = tun_ppa[p]) ){
+  if( !(ppa = tun_find_ppa(str, p)) ){
      tundlerrack(wq, mp, dlp->dl_primitive, DL_BADPPA, 0);
      return;
   }

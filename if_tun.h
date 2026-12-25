@@ -42,6 +42,7 @@ struct tunppa {
   unsigned int id;    		/* Iface number		*/
   queue_t *rq;			/* Control Stream RQ    */
   struct tunstr * p_str; 	/* Protocol Streams 	*/
+  zoneid_t zoneid;		/* Zone that created it */
 #ifdef TUNTAP_TAP
     struct ether_addr  etheraddr;  /* Ethernet Address */
 #endif    
@@ -59,6 +60,7 @@ struct tunstr {
   u_long state;			/* DL state */
   u_long sap;			/* bound sap */
   u_long minor;			/* minor device number */
+  zoneid_t zoneid;		/* zone of the opener */
 };
 
 /* Flags */
