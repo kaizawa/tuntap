@@ -82,6 +82,14 @@ static unsigned char broadcastaddr[6] = {0xff, 0xff, 0xff, 0xff, 0xff, 0xff};
 static struct ether_addr localmacaddr;
 #endif
 
+/*
+ * Largest frame user space may write to the control stream: a maximum
+ * size IP packet, plus a VLAN-tagged Ethernet header for tap.  The
+ * stream head also caps writes at strmsgsz, 64 KiB by default.  What IP
+ * sends is still limited by dl_max_sdu.
+ */
+#define TUN_MAXPSZ	(65535 + 18)
+
 static struct module_info tunminfo = {
   125,		/* mi_idnum  - Module ID number	*/
 #ifdef TUNTAP_TAP
@@ -90,7 +98,7 @@ static struct module_info tunminfo = {
   "tun",        /* mi_idname - Module name      */
 #endif
   21,		/* mi_minpsz - Min packet size 	*/
-  2048,		/* mi_maxpsz - Max packet size 	*/
+  TUN_MAXPSZ,	/* mi_maxpsz - Max packet size 	*/
   (32 * 1024),	/* mi_hiwat  - Hi-water mark 	*/
   21		/* mi_lowat  _ Lo-water mark 	*/
 };
