@@ -1161,12 +1161,28 @@ static mblk_t * tun_eth_hdr(mblk_t *mp, int type)
 
 }
 
+/* Pass a frame up a stream, raw or as DL_UNITDATA_IND as the stream asked */
+static void tun_sendup(struct tunstr *tmp, mblk_t *mp, u_short type)
+{
+  if( tmp->flags & TUN_RAW ){
+#ifdef TUNTAP_TUN
+     if( !(mp = tun_eth_hdr(mp, type)) )
+        return;
+#endif
+     putnext(tmp->rq, mp);
+     return;
+  }
+  if( (mp = tun_unitdata_ind(mp, type)) )
+     putnext(tmp->rq, mp);
+}
+
 /* Route frames */
 static void tun_frame(queue_t *wq, mblk_t *mp, int q)
 {
   struct tunstr *str = (struct tunstr *)wq->q_ptr;
   register struct tunppa *ppa;
   register struct tunstr *tmp;
+  struct tunstr *last;
   mblk_t *nmp;
   u_short type = 0; /* In TAP mode, it only gets passed to tun_initdata_ind(), which ignores it */
 #if defined(TUNTAP_TUN)
@@ -1208,15 +1224,7 @@ static void tun_frame(queue_t *wq, mblk_t *mp, int q)
 
   	DBG(CE_CONT,"tun: frame %lu -> sniffer %p\n", (ulong_t)msgdsize(nmp), tmp);
 
-        if( tmp->flags & TUN_RAW ){
-#ifdef TUNTAP_TUN
-           if( (nmp=tun_eth_hdr(nmp, type)) )
-#endif
-              putnext(tmp->rq, nmp);
-           continue;
-        }
-        if( (nmp=tun_unitdata_ind(nmp, type)) )
-           putnext(tmp->rq, nmp);
+        tun_sendup(tmp, nmp, type);
      }
   }
 
@@ -1237,7 +1245,14 @@ static void tun_frame(queue_t *wq, mblk_t *mp, int q)
      }
   } else {
      /* Data from the Control stream.
-      * Route frame to the Protocol streams. */
+      * Route frame to the Protocol streams.
+      *
+      * Every eligible stream but the last one gets a copy, the last one
+      * gets the frame itself.  Usually there is just one, IP, and it
+      * then receives a message nobody else holds a reference to:
+      * ip_input() copies every packet whose dblk is shared.  The frame
+      * is not modified until the loop is done, the copies are. */
+     last = NULL;
      for( tmp=ppa->p_str; tmp; tmp = tmp->p_next ){
 #ifdef TUNTAP_TAP
         /* Check if frame is eligible for the Protocol stream */
@@ -1247,25 +1262,21 @@ static void tun_frame(queue_t *wq, mblk_t *mp, int q)
          if (tmp->sap != type)
             continue;
 #endif
-         if( canputnext(tmp->rq) ){
-           if( !(nmp = dupmsg(mp)))
-                 continue;
+         if( !canputnext(tmp->rq) )
+            continue;
 
-  	   DBG(CE_CONT,"tun: frame %lu -> proto %p\n", (ulong_t)msgdsize(nmp), tmp);
-
-           if( tmp->flags & TUN_RAW ){
-#ifdef TUNTAP_TUN
-                 if( (nmp=tun_eth_hdr(nmp, type)) )
-#endif
-	         putnext(tmp->rq, nmp);
-	      continue;
-	   }
-           if( (nmp=tun_unitdata_ind(nmp, type)) )
-              putnext(tmp->rq, nmp);
-	}
+         if( last && (nmp = dupmsg(mp)) ){
+            DBG(CE_CONT,"tun: frame %lu -> proto %p\n", (ulong_t)msgdsize(nmp), last);
+            tun_sendup(last, nmp, type);
+         }
+         last = tmp;
      }
-     /* Free original message */
-     freemsg(mp);
+
+     if( last ){
+        DBG(CE_CONT,"tun: frame %lu -> proto %p\n", (ulong_t)msgdsize(mp), last);
+        tun_sendup(last, mp, type);
+     } else
+        freemsg(mp);
   }
 }
 #ifdef TUNTAP_TAP
